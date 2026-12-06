@@ -391,6 +391,7 @@ function renderStudents() {
       h('td', { className: 'small' }, s.lastSignIn || '—'),
       h('td', { className: 'small' }, s.workout || '—'),
       h('td', { className: 'actions' },
+        h('a', { className: 'link', href: `/admin/students/${s.id}/workouts`, title: 'Enter workouts from their printout' }, 'Enter Workouts'),
         h('button', { className: 'link', title: "Open this student's workout page", onclick: () => act(async () => {
           // Open the window first so iPad Safari doesn't block it as a pop-up.
           const win = window.open('', '_blank');
@@ -477,8 +478,20 @@ async function loadPrograms() {
   const active = programs.find((p) => p.active);
   const cur = $('program-current');
   cur.replaceChildren(active
-    ? h('div', {}, h('strong', {}, active.name), ` · ${active.totalDays} workouts · uploaded ${active.uploaded} · ${active.students} student${active.students === 1 ? '' : 's'} started`)
+    ? h('div', {}, h('strong', {}, active.name),
+      ` · ${fmtDay(active.startDate)} – ${fmtDay(active.endDate)} · ${active.students} student${active.students === 1 ? '' : 's'} started`)
     : h('span', {}, 'No program yet. Upload one below. Until then, students sign in without a workout.'));
+  $('start-row').hidden = !active;
+  if (active) {
+    $('start-date').value = active.startDate;
+    $('start-save').onclick = () => act(async () => {
+      if (!$('start-date').value) throw new Error('Please choose a start date');
+      await api(`/api/admin/programs/${active.id}/start-date`, { method: 'PUT', body: { startDate: $('start-date').value } });
+      flash('Session start date changed. (It always starts on a Monday.)', 'ok');
+      await loadPrograms();
+    });
+  }
+  if (!$('program-start').value) $('program-start').value = nextMonday();
 
   const body = $('program-rows');
   body.replaceChildren();
@@ -499,8 +512,9 @@ async function loadPrograms() {
           $('program-result').scrollIntoView({ behavior: 'smooth' });
         }) }, 'View'),
         p.active ? null : h('button', { className: 'link', onclick: () => act(async () => {
-          if (!confirm(`Make "${p.name}" the active program? Everyone starts it at Day 1 on their next sign-in.`)) return;
-          await api(`/api/admin/programs/${p.id}/activate`, { method: 'POST' });
+          const startDate = prompt(`Make "${p.name}" the active program. Session start date (a Monday, YYYY-MM-DD):`, p.startDate || nextMonday());
+          if (!startDate) return;
+          await api(`/api/admin/programs/${p.id}/activate`, { method: 'POST', body: { startDate } });
           await loadPrograms();
         }) }, 'Make Active'),
         h('button', { className: 'link danger', onclick: () => act(async () => {
@@ -562,13 +576,22 @@ $('program-preview').addEventListener('click', () => act(async () => {
   }
 }));
 
+/** Today if it's a Monday, otherwise the coming Monday (YYYY-MM-DD). */
+function nextMonday() {
+  const d = new Date();
+  d.setDate(d.getDate() + ((8 - d.getDay()) % 7));
+  return d.toLocaleDateString('en-CA');
+}
+
 $('program-save').addEventListener('click', () => act(async () => {
   const file = programFile();
   const name = $('program-name').value.trim();
   if (!name) throw new Error('Please give the program a name');
   if (!confirm(`Make "${name}" the active program? Everyone starts it at Day 1 on their next sign-in.`)) return;
   $('program-save').disabled = true;
-  const r = await uploadProgram(`/api/admin/programs?name=${encodeURIComponent(name)}&filename=${encodeURIComponent(file.name)}`, file);
+  const startDate = $('program-start').value;
+  if (!startDate) throw new Error('Please choose the session start date');
+  const r = await uploadProgram(`/api/admin/programs?name=${encodeURIComponent(name)}&filename=${encodeURIComponent(file.name)}&startDate=${startDate}`, file);
   flash(`"${name}" is now the active program (${r.days} workouts).`, 'ok');
   $('program-file').value = '';
   $('program-name').value = '';

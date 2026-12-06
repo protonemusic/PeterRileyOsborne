@@ -424,3 +424,5 @@ dialog.prompt .row { flex-wrap: nowrap; }
   border: 1.5px dashed var(--border); border-radius: 10px; background: transparent; color: var(--text);
   font-variant-numeric: tabular-nums;
 }
+a.link { color: var(--accent); font-weight: 600; padding: 4px 6px; text-decoration: none; }
+a.link:hover { text-decoration: underline; }

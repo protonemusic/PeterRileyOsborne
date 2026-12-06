@@ -1,8 +1,13 @@
 'use strict';
 
 const $ = (id) => document.getElementById(id);
-const token = location.pathname.split('/').pop();
-const base = `/api/w/${encodeURIComponent(token)}`;
+// Two ways in: a student's own link (/w/<token>), or a coach entering a student's
+// workouts from the admin Students tab (/admin/students/<id>/workouts).
+const adminMatch = location.pathname.match(/^\/admin\/students\/(\d+)\/workouts\/?$/);
+const ADMIN = Boolean(adminMatch);
+const base = ADMIN
+  ? `/api/admin/students/${adminMatch[1]}`
+  : `/api/w/${encodeURIComponent(location.pathname.split('/').pop())}`;
 
 function h(tag, props = {}, ...children) {
   const el = document.createElement(tag);
@@ -22,7 +27,11 @@ async function api(path, options = {}) {
     body: options.body ? JSON.stringify(options.body) : undefined,
   });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(res.status === 404 ? 'This workout link is not valid. Ask your coach for a new one.' : data.error || 'Something went wrong');
+  if (ADMIN && res.status === 401) { location.replace(`/login?next=${encodeURIComponent(location.pathname)}`); throw new Error('Please log in'); }
+  if (!res.ok) {
+    if (res.status === 404 && !ADMIN) throw new Error('This workout link is not valid. Ask your coach for a new one.');
+    throw new Error(data.error || 'Something went wrong');
+  }
   return data;
 }
 
@@ -33,7 +42,7 @@ function showMessage(text, kind = 'error') {
   el.hidden = !text;
 }
 
-const fmtDate = (d) => new Date(`${d}T12:00:00`).toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
+const fmtDate = (d) => (d ? new Date(`${d}T12:00:00`).toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' }) : 'First visit');
 
 let dash = null;
 let current = null; // the workout shown in the form
@@ -41,6 +50,7 @@ let saveTimer = null;
 let saving = Promise.resolve();
 
 async function load() {
+  if (ADMIN) return loadAdmin();
   dash = await api('');
   const { student } = dash;
   $('student-name').textContent = `${student.firstName} ${student.lastName}`;
@@ -75,11 +85,67 @@ function renderHistory() {
   }
 }
 
+// ---------- coach entry (admin) ----------
+async function loadAdmin() {
+  dash = await api('/session');
+  const { student, program, days } = dash;
+  $('admin-bar').hidden = false;
+  $('student-name').textContent = `${student.firstName} ${student.lastName}`;
+  $('student-sport').textContent = student.sportName || '';
+  document.title = `Enter Workouts: ${student.firstName} ${student.lastName}`;
+  $('history-title').textContent = program ? `${program.name}: ${fmtDate(program.start)} – ${fmtDate(program.end)}` : 'Session';
+  if (!program) {
+    $('empty').hidden = false;
+    $('empty-text').textContent = 'There is no active program yet. Upload one on the Workouts tab first.';
+    return;
+  }
+  renderDays();
+  // Open today's workout if there is one; otherwise the first day not yet logged.
+  const todayIso = new Date().toLocaleDateString('en-CA');
+  const pick = days.find((d) => d.date === todayIso) || days.find((d) => !d.logged) || days[0];
+  await openDay(pick);
+}
+
+function renderDays() {
+  const list = $('history');
+  list.replaceChildren();
+  $('history-card').hidden = false;
+  for (const d of dash.days) {
+    const status = d.completed ? ['ok', 'Done'] : d.logged ? ['', 'Started'] : ['warn', 'Not logged'];
+    list.append(h('li', {},
+      h('button', {
+        type: 'button',
+        className: `history-item${current && current.dayNumber === d.dayNumber ? ' active' : ''}`,
+        onclick: () => openDay(d).then(() => $('workout').scrollIntoView({ behavior: 'smooth' })).catch((e) => showMessage(e.message)),
+      },
+      h('span', {},
+        h('span', { className: 'small muted' }, `${fmtDate(d.date)} · Day ${d.dayNumber}`),
+        h('span', { className: 'history-label' }, d.label)),
+      h('span', { className: `pill ${status[0]}` }, status[1])),
+    ));
+  }
+}
+
+async function openDay(d) {
+  if (!d.workoutId) {
+    d.workoutId = (await api(`/session/${d.dayNumber}`, { method: 'POST' })).workoutId;
+  }
+  await openWorkout(d.workoutId);
+}
+
+/** Keep the admin day list in step after a save. */
+function markDay(patch) {
+  if (!ADMIN || !current) return;
+  const d = dash.days.find((x) => x.workoutId === current.id);
+  if (d) Object.assign(d, patch);
+  renderDays();
+}
+
 async function openWorkout(id) {
   await flush();
   current = (await api(`/workouts/${id}`)).workout;
   renderWorkout();
-  renderHistory();
+  if (ADMIN) renderDays(); else renderHistory();
 }
 
 function renderWorkout() {
@@ -88,7 +154,6 @@ function renderWorkout() {
   $('w-eyebrow').textContent = `Day ${w.dayNumber} of ${w.totalDays} · ${fmtDate(w.date)}`;
   $('w-label').textContent = w.label;
   $('w-note').textContent = [w.weekTitle, w.weekNote].filter(Boolean).join(' — ');
-  $('w-restarted').hidden = !w.restarted;
   $('w-notes').value = w.results.notes || '';
   const box = $('w-items');
   box.replaceChildren();
@@ -201,6 +266,7 @@ function save(extra = {}) {
     try {
       await api(`/workouts/${w.id}`, { method: 'PUT', body: { results: w.results, ...extra } });
       if (w === current) $('w-status').textContent = 'Saved';
+      if (w === current) markDay({ logged: true });
     } catch (err) {
       $('w-status').textContent = '';
       showMessage(`Not saved: ${err.message}`);
@@ -219,10 +285,14 @@ $('w-finish').addEventListener('click', async () => {
   const completed = !current.completed;
   await save({ completed });
   current.completed = completed;
-  const entry = dash.workouts.find((x) => x.id === current.id);
-  if (entry) entry.completed = completed;
   renderFinish();
-  renderHistory();
+  if (ADMIN) {
+    markDay({ completed, logged: true });
+  } else {
+    const entry = dash.workouts.find((x) => x.id === current.id);
+    if (entry) entry.completed = completed;
+    renderHistory();
+  }
   if (completed) $('w-status').textContent = 'Workout saved. Great job!';
 });
 

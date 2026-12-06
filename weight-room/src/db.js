@@ -153,6 +153,10 @@ function migrate(db) {
   }
   db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_students_token ON students(workout_token)');
 
+  // Shared session calendar: each program has a start date (a Monday).
+  const programCols = db.prepare('PRAGMA table_info(programs)').all().map((c) => c.name);
+  if (!programCols.includes('start_date')) db.exec('ALTER TABLE programs ADD COLUMN start_date TEXT');
+
   // Boys/girls for each sport (for the Hall of Fame); existing sports get a guess from their name.
   const sportCols = db.prepare('PRAGMA table_info(sports)').all().map((c) => c.name);
   if (!sportCols.includes('gender')) {

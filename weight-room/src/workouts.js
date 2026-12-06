@@ -2,11 +2,10 @@
 
 const crypto = require('node:crypto');
 const { tx } = require('./db');
-const { localDate } = require('./time');
 const { label } = require('./programParser');
 
-/** Missing more than this many weight room days in a row starts a student over at Day 1. */
-const MAX_MISSED_DAYS = 5;
+/** Workouts per week in the shared session (Monday to Friday). */
+const DAYS_PER_WEEK = 5;
 
 /** Warm-up: every day. */
 const WARMUP = {
@@ -83,19 +82,68 @@ function insertDay(db, programId, d) {
 
 // ---------- programs ----------
 /** Saves uploaded days (testing days are added here) as the new active program. */
-function saveProgram(db, { name, filename, days }, nowIso) {
+function saveProgram(db, { name, filename, days, startDate }, nowIso) {
   days = withTestDays(days);
+  const start = mondayOf(startDate || nowIso.slice(0, 10));
   return tx(db, () => {
     db.exec('UPDATE programs SET active = 0');
-    const programId = Number(db.prepare('INSERT INTO programs (name, filename, created_at, active) VALUES (?, ?, ?, 1)')
-      .run(name, filename || '', nowIso).lastInsertRowid);
+    const programId = Number(db.prepare(`INSERT INTO programs (name, filename, created_at, active, start_date)
+      VALUES (?, ?, ?, 1, ?)`).run(name, filename || '', nowIso, start).lastInsertRowid);
     for (const d of days) insertDay(db, programId, d);
     return programId;
   });
 }
 
+// ---------- the shared session calendar ----------
+// Everyone follows the same calendar: Week 1 Monday is the session's start date, and the
+// workouts run Monday to Friday. Each student's first visit is their orientation & strength
+// test; the final strength test replaces the session's last workout day for everyone.
+const toUtc = (ymd) => Date.parse(`${ymd}T00:00:00Z`);
+const addDays = (ymd, n) => new Date(toUtc(ymd) + n * 86400000).toISOString().slice(0, 10);
+/** The Monday on or before a date (YYYY-MM-DD). */
+function mondayOf(ymd) {
+  const dow = new Date(toUtc(ymd)).getUTCDay(); // 0 = Sunday
+  return addDays(ymd, -((dow + 6) % 7));
+}
+
+/**
+ * The session's dates. Program day 1 is the orientation test (each student's first visit) and
+ * day N the final test; days 2..N-1 are the workouts, in order, on consecutive weekdays.
+ */
+function schedule(program) {
+  const total = program.totalDays;
+  const workoutCount = Math.max(0, total - 2);
+  const dateOf = (k) => addDays(program.startDate, Math.floor(k / DAYS_PER_WEEK) * 7 + (k % DAYS_PER_WEEK));
+  const lastIndex = workoutCount - 1; // replaced by the final test
+  const dates = new Map(); // dayNumber -> date
+  for (let k = 0; k < lastIndex; k++) dates.set(k + 2, dateOf(k));
+  if (lastIndex >= 0) dates.set(total, dateOf(lastIndex));
+  return { start: program.startDate, end: lastIndex >= 0 ? dateOf(lastIndex) : program.startDate, lastIndex, dates };
+}
+
+/** Where a date falls in the session: { before } / { weekend } / { after } / { index }. */
+function sessionIndex(program, date) {
+  const days = Math.round((toUtc(date) - toUtc(program.startDate)) / 86400000);
+  if (days < 0) return { before: true };
+  if (days % 7 >= DAYS_PER_WEEK) return { weekend: true };
+  const index = Math.floor(days / 7) * DAYS_PER_WEEK + (days % 7);
+  return index > schedule(program).lastIndex ? { after: true } : { index };
+}
+
+function setStartDate(db, programId, date) {
+  db.prepare('UPDATE programs SET start_date = ? WHERE id = ?').run(mondayOf(date), programId);
+}
+
+/** Programs saved before the shared calendar get a start date: the Monday of their first workout. */
+function addMissingStartDates(db) {
+  for (const p of db.prepare('SELECT id, created_at FROM programs WHERE start_date IS NULL').all()) {
+    const first = db.prepare('SELECT MIN(assigned_date) AS d FROM student_workouts WHERE program_id = ?').get(p.id).d;
+    setStartDate(db, p.id, first || p.created_at.slice(0, 10));
+  }
+}
+
 function activeProgram(db) {
-  return db.prepare(`SELECT p.id, p.name, p.filename, p.created_at AS createdAt,
+  return db.prepare(`SELECT p.id, p.name, p.filename, p.created_at AS createdAt, p.start_date AS startDate,
       (SELECT COUNT(*) FROM program_days d WHERE d.program_id = p.id) AS totalDays
     FROM programs p WHERE p.active = 1`).get() || null;
 }
@@ -125,20 +173,6 @@ function resetToken(db, studentId) {
   return token;
 }
 
-/** Number of days strictly between two local dates on which anyone signed in. */
-function openDaysBetween(db, afterDate, beforeDate, tz) {
-  const from = new Date(Date.parse(`${afterDate}T00:00:00Z`) - 36 * 3600 * 1000).toISOString();
-  const to = new Date(Date.parse(`${beforeDate}T00:00:00Z`) + 36 * 3600 * 1000).toISOString();
-  const days = new Set();
-  for (const { signed_in_at: at } of db.prepare(
-    'SELECT signed_in_at FROM sign_ins WHERE signed_in_at >= ? AND signed_in_at < ?',
-  ).all(from, to)) {
-    const d = localDate(new Date(at), tz);
-    if (d > afterDate && d < beforeDate) days.add(d);
-  }
-  return days.size;
-}
-
 function summarize(db, row, program) {
   if (!row) return null;
   const day = getProgramDay(db, row.program_id, row.day_number);
@@ -153,12 +187,12 @@ function summarize(db, row, program) {
 }
 
 /**
- * Called when a student signs in. Gives them today's workout (once per day):
- * Day 1 on their first visit, then the next day each visit; Day 1 again after missing
- * more than MAX_MISSED_DAYS weight room days; "complete" after the last day.
+ * Called when a student signs in: today's workout from the shared calendar (once per day).
+ * First visit = orientation & strength test; the session's last day = final test;
+ * weekends and days before the session = no workout; after the session = "complete".
  * Returns { status: 'assigned' | 'complete' | 'none', workout }.
  */
-function assignWorkout(db, { studentId, signInId, today, tz }) {
+function assignWorkout(db, { studentId, signInId, today }) {
   const program = activeProgram(db);
   if (!program || !program.totalDays) return { status: 'none', workout: null };
 
@@ -166,23 +200,68 @@ function assignWorkout(db, { studentId, signInId, today, tz }) {
     ORDER BY id DESC LIMIT 1`).get(studentId, today);
   if (todays) return { status: 'assigned', workout: summarize(db, todays, program) };
 
-  const last = db.prepare(`SELECT * FROM student_workouts WHERE student_id = ? AND program_id = ?
-    ORDER BY assigned_date DESC, id DESC LIMIT 1`).get(studentId, program.id);
+  const where = sessionIndex(program, today);
+  if (where.after) return { status: 'complete', workout: null };
+  if (where.before || where.weekend) return { status: 'none', workout: null };
 
-  let dayNumber = 1;
-  let restarted = false;
-  if (last) {
-    if (last.day_number >= program.totalDays) return { status: 'complete', workout: null, program };
-    if (openDaysBetween(db, last.assigned_date, today, tz) > MAX_MISSED_DAYS) {
-      restarted = true;
-    } else {
-      dayNumber = last.day_number + 1;
-    }
-  }
+  const tested = db.prepare('SELECT 1 FROM student_workouts WHERE student_id = ? AND program_id = ? AND day_number = 1')
+    .get(studentId, program.id);
+  const { lastIndex } = schedule(program);
+  const dayNumber = !tested ? 1 : where.index === lastIndex ? program.totalDays : where.index + 2;
+
+  // Already logged that day (e.g. entered by a coach)? Use it rather than making a second one.
+  const existing = db.prepare('SELECT * FROM student_workouts WHERE student_id = ? AND program_id = ? AND day_number = ?')
+    .get(studentId, program.id, dayNumber);
+  if (existing) return { status: 'assigned', workout: summarize(db, existing, program) };
+
   const id = Number(db.prepare(`INSERT INTO student_workouts
-    (student_id, program_id, sign_in_id, day_number, assigned_date, restarted) VALUES (?, ?, ?, ?, ?, ?)`)
-    .run(studentId, program.id, signInId ?? null, dayNumber, today, restarted ? 1 : 0).lastInsertRowid);
+    (student_id, program_id, sign_in_id, day_number, assigned_date) VALUES (?, ?, ?, ?, ?)`)
+    .run(studentId, program.id, signInId ?? null, dayNumber, today).lastInsertRowid);
   return { status: 'assigned', workout: summarize(db, db.prepare('SELECT * FROM student_workouts WHERE id = ?').get(id), program) };
+}
+
+/**
+ * A coach entering a student's workouts (from their printout): every day of the active
+ * session with its date and whether something is logged.
+ */
+function sessionDays(db, studentId) {
+  const program = activeProgram(db);
+  if (!program || !program.totalDays) return { program: null, days: [] };
+  const { dates } = schedule(program);
+  const rows = db.prepare(`SELECT id, day_number, assigned_date, completed_at, results FROM student_workouts
+    WHERE student_id = ? AND program_id = ?`).all(studentId, program.id);
+  const byDay = new Map(rows.map((r) => [r.day_number, r]));
+  const days = [];
+  for (let n = 1; n <= program.totalDays; n++) {
+    if (n !== 1 && !dates.has(n)) continue; // the last workout day is replaced by the final test
+    const day = getProgramDay(db, program.id, n);
+    const row = byDay.get(n);
+    days.push({
+      dayNumber: n,
+      label: label(day),
+      date: row?.assigned_date || (n === 1 ? null : dates.get(n)),
+      workoutId: row?.id ?? null,
+      completed: Boolean(row?.completed_at),
+      logged: Boolean(row?.results),
+    });
+  }
+  const s = schedule(program);
+  return { program: { id: program.id, name: program.name, totalDays: program.totalDays, start: s.start, end: s.end }, days };
+}
+
+/** Make sure a student has a workout row for a session day (for a coach to fill in). */
+function ensureSessionWorkout(db, studentId, dayNumber, today) {
+  const program = activeProgram(db);
+  if (!program) return null;
+  const existing = db.prepare('SELECT id FROM student_workouts WHERE student_id = ? AND program_id = ? AND day_number = ?')
+    .get(studentId, program.id, dayNumber);
+  if (existing) return existing.id;
+  const { dates } = schedule(program);
+  if (dayNumber !== 1 && !dates.has(dayNumber)) return null;
+  // The orientation test has no fixed date: use today, or the session start if that's later.
+  const date = dayNumber === 1 ? (today > program.startDate ? today : program.startDate) : dates.get(dayNumber);
+  return Number(db.prepare(`INSERT INTO student_workouts (student_id, program_id, day_number, assigned_date)
+    VALUES (?, ?, ?, ?)`).run(studentId, program.id, dayNumber, date).lastInsertRowid);
 }
 
 /** Where a student is in the active program, for the admin Students list. */
@@ -329,6 +408,7 @@ function dashboard(db, token, today) {
 }
 
 module.exports = {
-  oneRepMaxFrom, MAX_MISSED_DAYS, ONE_REP_MAX_FACTOR, withTestDays, addMissingTestDays, saveProgram, activeProgram, getProgramDay, ensureToken, resetToken, openDaysBetween,
-  assignWorkout, progressFor, workoutDetail, saveResults, dashboard,
+  oneRepMaxFrom, ONE_REP_MAX_FACTOR, withTestDays, addMissingTestDays, saveProgram, activeProgram, getProgramDay,
+  ensureToken, resetToken, mondayOf, schedule, sessionIndex, setStartDate, addMissingStartDates, sessionDays,
+  ensureSessionWorkout, assignWorkout, progressFor, workoutDetail, saveResults, dashboard,
 };

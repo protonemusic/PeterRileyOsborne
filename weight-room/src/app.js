@@ -49,6 +49,7 @@ function createApp({ db, mailer, config }) {
   const now = config.now || (() => new Date());
   const today = () => localDate(now(), tz);
   workouts.addMissingTestDays(db);
+  workouts.addMissingStartDates(db);
   const app = express();
   app.disable('x-powered-by');
   if (config.trustProxy) app.set('trust proxy', 1);
@@ -519,19 +520,25 @@ function createApp({ db, mailer, config }) {
     const name = String(req.query.name || '').trim().slice(0, 100);
     if (!name) throw bad('Please give the program a name');
     const { days } = await parseUpload(req);
+    const startDate = String(req.query.startDate || '');
+    if (!isValidDate(startDate)) throw bad('Please choose the session start date');
     const filename = String(req.query.filename || '').slice(0, 200);
-    const id = workouts.saveProgram(db, { name, filename, days }, now().toISOString());
+    const id = workouts.saveProgram(db, { name, filename, days, startDate }, now().toISOString());
     const saved = db.prepare('SELECT COUNT(*) AS n FROM program_days WHERE program_id = ?').get(id).n;
     res.status(201).json({ id, days: saved });
   });
 
   admin.get('/programs', (_req, res) => {
     const programs = db.prepare(`SELECT p.id, p.name, p.filename, p.created_at AS createdAt, p.active,
+        p.start_date AS startDate,
         (SELECT COUNT(*) FROM program_days d WHERE d.program_id = p.id) AS totalDays,
         (SELECT COUNT(DISTINCT student_id) FROM student_workouts w WHERE w.program_id = p.id) AS students
       FROM programs p ORDER BY p.created_at DESC`).all();
     res.json({
-      programs: programs.map((p) => ({ ...p, active: Boolean(p.active), uploaded: formatDay(p.createdAt, tz) })),
+      programs: programs.map((p) => ({
+        ...p, active: Boolean(p.active), uploaded: formatDay(p.createdAt, tz),
+        endDate: p.startDate ? workouts.schedule(p).end : null,
+      })),
     });
   });
 
@@ -545,10 +552,56 @@ function createApp({ db, mailer, config }) {
   admin.post('/programs/:id/activate', (req, res) => {
     const id = toId(req.params.id);
     if (!db.prepare('SELECT 1 FROM programs WHERE id = ?').get(id)) throw notFound('Program');
+    const startDate = req.body?.startDate;
+    if (startDate != null && !isValidDate(startDate)) throw bad('Please choose a valid start date');
     tx(db, () => {
       db.exec('UPDATE programs SET active = 0');
       db.prepare('UPDATE programs SET active = 1 WHERE id = ?').run(id);
+      if (startDate) workouts.setStartDate(db, id, startDate);
     });
+    res.json({ ok: true });
+  });
+
+  // Move the session's start (always a Monday; any date picks that week's Monday).
+  admin.put('/programs/:id/start-date', (req, res) => {
+    const id = toId(req.params.id);
+    if (!isValidDate(req.body?.startDate)) throw bad('Please choose a valid start date');
+    if (!db.prepare('SELECT 1 FROM programs WHERE id = ?').get(id)) throw notFound('Program');
+    workouts.setStartDate(db, id, req.body.startDate);
+    res.json({ startDate: db.prepare('SELECT start_date AS d FROM programs WHERE id = ?').get(id).d });
+  });
+
+  // ---------- coaches entering a student's workouts (from their printout) ----------
+  const studentOr404 = (id) => {
+    const st = db.prepare('SELECT id, first_name AS firstName, last_name AS lastName FROM students WHERE id = ?').get(id);
+    if (!st) throw notFound('Student');
+    return st;
+  };
+
+  admin.get('/students/:id/session', (req, res) => {
+    const st = studentOr404(toId(req.params.id));
+    const { program, days } = workouts.sessionDays(db, st.id);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ student: { firstName: st.firstName, lastName: st.lastName, sportName: withSports(st).sportName }, program, days });
+  });
+
+  admin.post('/students/:id/session/:day', (req, res) => {
+    const st = studentOr404(toId(req.params.id));
+    const id = workouts.ensureSessionWorkout(db, st.id, toId(req.params.day, 'day'), today());
+    if (!id) throw notFound('Session day');
+    res.json({ workoutId: id });
+  });
+
+  admin.get('/students/:id/workouts/:wid', (req, res) => {
+    const detail = workouts.workoutDetail(db, toId(req.params.id), toId(req.params.wid), tz);
+    if (!detail) throw notFound('Workout');
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ workout: detail });
+  });
+
+  admin.put('/students/:id/workouts/:wid', (req, res) => {
+    const ok = workouts.saveResults(db, toId(req.params.id), toId(req.params.wid), req.body, now().toISOString());
+    if (!ok) throw notFound('Workout');
     res.json({ ok: true });
   });
 
@@ -666,8 +719,12 @@ function createApp({ db, mailer, config }) {
     for (const g of groups) {
       const withEmail = g.coaches.filter((c) => c.email);
       if (!withEmail.length) {
+        // Nobody to email: clear these anyway, so the next email only covers new sign-ins.
         const reason = g.coaches.length ? 'No coach email addresses on file' : 'No coaches on file';
-        results.push({ sportName: g.sportName, status: 'skipped', reason, count: g.signIns.length });
+        const clearedAt = now().toISOString();
+        const mark = db.prepare('UPDATE sign_in_sports SET notified_at = ? WHERE sign_in_id = ? AND sport_id = ?');
+        tx(db, () => { for (const s of g.signIns) mark.run(clearedAt, s.id, g.sportId); });
+        results.push({ sportName: g.sportName, status: 'skipped', reason: `${reason} (cleared)`, count: g.signIns.length });
         continue;
       }
       const to = withEmail.map((c) => (c.name ? `"${c.name.replace(/"/g, '')}" <${c.email}>` : c.email));
@@ -805,6 +862,7 @@ function createApp({ db, mailer, config }) {
   });
   app.get('/', page('index.html', ANYONE));
   app.get('/admin', page('admin.html', STAFF));
+  app.get('/admin/students/:id/workouts', page('workout.html', STAFF));
   app.get('/hall-of-fame', page('hall-of-fame.html', STAFF));
   // "no-cache" = browsers may keep a copy but must check for a newer one each time,
   // so the kiosk iPad picks up new versions right after a deploy.

@@ -13,8 +13,8 @@ button emails each sport's coaches a list of their athletes who signed in.
     doesn't create a duplicate.
 - **Admin** (`/admin`, staff and admins only; kiosk accounts never see the Admin link):
   - **Sign-ins & Notify:** today's sign-ins (or any day), a preview of each coach's email,
-    and the **Notify Coaches** button. Each sign-in is emailed only once, so you can press it
-    daily, weekly, or whenever you like.
+    and the **Notify Coaches** button. Each send covers the sign-ins since the last send; afterwards
+    everything is cleared (including sports with no coach email), so nothing is sent twice.
   - **Sports, Seasons & Coaches:** set when Fall, Winter and Spring run (once, for the whole school),
     add sports, mark each one Fall / Winter / Spring (any combination) and Boys / Girls, and add coaches.
     Tap a sport to expand it. **Import Sports & Coaches** at the bottom takes a pasted list
@@ -22,9 +22,11 @@ button emails each sport's coaches a list of their athletes who signed in.
     A coach's email is optional at first; coaches without one show **No email** and aren't emailed
     until you add it.
     Coach emails go to the coaches of every sport a student plays.
-  - **Workouts:** upload the workout program (PDF or Word), preview every day, then make it active.
-  - **Students:** fix names or sports, see where each student is in the program, open a student's
-    workout page, or give them a new workout link.
+  - **Workouts:** upload the workout program (PDF or Word), preview every day, choose the session's
+    start date (a Monday), then make it active. The start date can be changed later.
+  - **Students:** fix names or sports, see where each student is in the program, **Enter Workouts**
+    for a student from their printout (every day of the session, logged or not), open their workout
+    page, or give them a new workout link.
   - **Personal Bests:** every tested student's starting and current estimated 1 rep max for bench,
     squat and deadlift, combined weight, weight increase and percent increase, filterable by sport,
     with a totals row. Starting = first-ever test, Current = most recent; after one test only
@@ -47,12 +49,14 @@ button emails each sport's coaches a list of their athletes who signed in.
    student's own workout page on their phone (no login; the link is private to them). It shows only
    their name, sport, today's workout form (weight and reps for each set, or done/time for running
    drills) and their workout history, plus what they lifted last time for each exercise.
-3. Each weight room day a student signs in, they get the next workout (Day 1, Day 2, …). Signing in
-   twice in one day doesn't skip ahead.
-   - **Day 1** is orientation and strength testing: an "Orientation completed" checkbox plus Bench
+3. Everyone follows the same 8-week calendar from the session's start date: Week 1 Monday is the
+   start date and workouts run Monday to Friday, so on any date every student gets that date's
+   workout. Weekends and days before the start have no workout.
+   - Each student's **first visit** is orientation and strength testing: an "Orientation completed" checkbox plus Bench
      Press, Squat and Deadlift for 6 reps to failure. The page shows the estimated 1 rep max
      (weight × 1.18, since 6 reps is about 85% of a 1 rep max).
-   - The **last day** is the same strength test, showing each student's Day 1 numbers as "last time".
+   - The **final strength test** replaces the session's last workout day (Week 8 Friday) for everyone,
+     showing each student's first test as "last time".
    - These two days are added to every program automatically, so the 40-day football program is 42 days.
    - **Warm-up** (every day): Easy Jog, High Knees, Butt Kicks, Walking Knee Hugs,
      Walking Lunge with Twist, Frankenstein's, Lateral Shuffle, Inchworm to Spiderman, Arm Circles,
@@ -60,9 +64,7 @@ button emails each sport's coaches a list of their athletes who signed in.
      stretch, Figure-4 Glute Stretch, Butterflies, Calf/Achilles Stretch, Cross-body shoulder
      stretch, Child's Pose. Each shows as a numbered list with one checkbox to mark it done.
      (They are set in `src/workouts.js`.)
-4. Missing **more than 5 days the weight room was open** (days anyone signed in) starts them over at
-   Day 1. Weekends, holidays and breaks don't count.
-5. After the last day they see **Program complete** until a new program is made active. Making a new
+4. After the last day they see **Program complete** until a new program is made active. Making a new
    program active starts everyone at Day 1 on their next sign-in.
 
 **File format.** Each workout needs a heading like `Monday: Weights` or `Day 3: Lower Body` at the

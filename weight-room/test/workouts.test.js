@@ -55,8 +55,10 @@ async function setup() {
     }
     return r.body;
   };
-  const uploadPdf = (name = 'Football 8-Week') =>
-    call('POST', `/api/admin/programs?name=${encodeURIComponent(name)}&filename=program.pdf`, null, { raw: PDF, type: 'application/octet-stream' });
+  // The session starts Monday Nov 16, 2026 unless another start date is given.
+  const uploadPdf = (name = 'Football 8-Week', startDate = '2026-11-16') =>
+    call('POST', `/api/admin/programs?name=${encodeURIComponent(name)}&filename=program.pdf${startDate ? `&startDate=${startDate}` : ''}`,
+      null, { raw: PDF, type: 'application/octet-stream' });
   return { db, base, call, phone, student, day, signIn, uploadPdf, close: () => new Promise((r) => server.close(r)) };
 }
 
@@ -132,18 +134,23 @@ test('preview and upload a program (with testing days added)', async () => {
     assert.deepEqual(preview.body.days[41].items.map((i) => i.name), ['Bench Press', 'Squat', 'Deadlift']);
     assert.equal((await t.call('GET', '/api/admin/programs')).body.programs.length, 0, 'preview saves nothing');
     assert.equal((await t.uploadPdf('')).status, 400, 'name required');
-    const r = await t.uploadPdf();
+    assert.equal((await t.uploadPdf('Football 8-Week', '')).status, 400, 'start date required');
+    const r = await t.uploadPdf('Football 8-Week', '2026-11-18'); // a Wednesday: the session starts that Monday
     assert.equal(r.status, 201);
     assert.equal(r.body.days, 42);
     const list = (await t.call('GET', '/api/admin/programs')).body.programs;
-    assert.deepEqual(list.map((p) => [p.name, p.totalDays, p.active]), [['Football 8-Week', 42, true]]);
+    assert.deepEqual(list.map((p) => [p.name, p.totalDays, p.active, p.startDate, p.endDate]),
+      [['Football 8-Week', 42, true, '2026-11-16', '2027-01-08']]); // Week 8 Friday
+    // Moving the start date.
+    assert.equal((await t.call('PUT', `/api/admin/programs/${r.body.id}/start-date`, { startDate: '2027-01-06' })).body.startDate, '2027-01-04');
   } finally { await t.close(); }
 });
 
-test('signing up gives Day 1 (testing); each later sign-in gives the next workout, once per day', async () => {
+test('shared calendar: first visit is the test, then everyone gets that date\'s workout', async () => {
   const t = await setup();
   try {
-    await t.uploadPdf();
+    await t.uploadPdf(); // starts Mon Nov 16
+    t.day('2026-11-16');
     const s = await t.student('Ava');
     const up = s.signup;
     assert.equal(up.signedIn, true);
@@ -158,66 +165,66 @@ test('signing up gives Day 1 (testing); each later sign-in gives the next workou
     assert.equal(r.alreadySignedIn, true);
     assert.equal(r.workout.dayNumber, 1);
 
-    t.day('2026-11-17');
-    const r2 = await t.signIn(s);
-    assert.equal(r2.workout.dayNumber, 2);
-    assert.equal(r2.workout.label, 'Week 1 · Monday: Weights');
-    t.day('2026-11-19'); // skipped a day the room was closed: no penalty
+    // Skipping days doesn't matter: it's whatever the calendar says.
+    t.day('2026-11-19'); // Week 1 Thursday
+    assert.equal((await t.signIn(s)).workout.label, 'Week 1 · Thursday: Run (Quickness + Agility)');
+    t.day('2026-12-02'); // Week 3 Wednesday
     const r3 = await t.signIn(s);
-    assert.equal(r3.workout.dayNumber, 3);
-    assert.equal(r3.workout.label, 'Week 1 · Tuesday: Run (Speed + Power)');
+    assert.equal(r3.workout.label, 'Week 3 · Wednesday: Weights');
     assert.equal(r3.dashboardUrl, up.dashboardUrl, 'same link every time');
+
+    // A student joining late takes the test on their first visit, then follows the calendar.
+    const ben = await t.student('Ben'); // also Dec 2
+    assert.equal(ben.signup.workout.label, 'Orientation & Strength Testing');
+    t.day('2026-12-03');
+    assert.equal((await t.signIn(ben)).workout.label, 'Week 3 · Thursday: Run (Quickness + Agility)');
+    assert.equal((await t.signIn(s)).workout.label, 'Week 3 · Thursday: Run (Quickness + Agility)', 'same workout for everyone');
   } finally { await t.close(); }
 });
 
-test('missing more than 5 weight room days starts over at Day 1', async () => {
+test('shared calendar: weekends, before the start, the final test day, and after the end', async () => {
   const t = await setup();
   try {
-    await t.uploadPdf();
-    const ava = await t.student('Ava');
-    const ben = await t.student('Ben');
-    t.day('2026-11-16');
-    await t.signIn(ava); // Day 1
-    t.day('2026-11-17');
-    await t.signIn(ava); // Day 2
-
-    // Ben comes in on 5 days Ava misses (weekend in between doesn't count).
-    for (const d of ['2026-11-18', '2026-11-19', '2026-11-20', '2026-11-23', '2026-11-24']) { t.day(d); await t.signIn(ben); }
-    t.day('2026-11-25');
-    let r = await t.signIn(ava);
-    assert.equal(r.workout.dayNumber, 3, 'missing exactly 5 days is OK');
-    assert.equal(r.workout.restarted, false);
-
-    for (const d of ['2026-11-30', '2026-12-01', '2026-12-02', '2026-12-03', '2026-12-04', '2026-12-07']) { t.day(d); await t.signIn(ben); }
-    t.day('2026-12-08');
-    r = await t.signIn(ava);
-    assert.equal(r.workout.dayNumber, 1, 'missing 6 days starts over');
-    assert.equal(r.workout.restarted, true);
-    t.day('2026-12-09');
-    assert.equal((await t.signIn(ava)).workout.dayNumber, 2);
+    await t.uploadPdf('Football 8-Week', '2026-11-23'); // starts Mon Nov 23
+    t.day('2026-11-20'); // before the session
+    const s = await t.student('Ava');
+    assert.deepEqual(s.signup.workout, { status: 'none' });
+    t.day('2026-11-23');
+    assert.equal((await t.signIn(s)).workout.label, 'Orientation & Strength Testing');
+    t.day('2026-11-28'); // Saturday
+    assert.deepEqual((await t.signIn(s)).workout, { status: 'none' });
+    t.day('2027-01-14'); // Week 8 Thursday
+    assert.equal((await t.signIn(s)).workout.label, 'Week 8 · Thursday: Run (Quickness + Agility)');
+    t.day('2027-01-15'); // Week 8 Friday: the final test replaces that workout
+    const fin = await t.signIn(s);
+    assert.equal(fin.workout.label, 'Final Strength Testing');
+    assert.equal(fin.workout.dayNumber, 42);
+    t.day('2027-01-18'); // after the session
+    const done = await t.signIn(s);
+    assert.equal(done.workout.status, 'complete');
+    assert.ok(done.qrSvg, 'still gets a link to their history');
   } finally { await t.close(); }
 });
 
 test('after the final testing day the program is complete', async () => {
   const t = await setup();
   try {
+    // Testing, Lift (Mon), Run (Tue, replaced by the final test), Testing.
     workouts.saveProgram(t.db, {
-      name: 'Two day', days: [
+      name: 'Two day', startDate: '2026-11-16', days: [
         { dayNumber: 1, week: 1, weekday: 'Monday', title: 'Lift', kind: 'weights', items: [{ name: 'Squat', sets: 2, reps: '5', prescription: '2 x 5' }] },
         { dayNumber: 2, week: 1, weekday: 'Tuesday', title: 'Run', kind: 'run', items: [{ name: 'Sprints', plan: '4 x 20 yd' }] },
       ],
     }, new Date().toISOString());
+    t.day('2026-11-13'); // the Friday before: no workout yet
+    const s = await t.student('Ava');
     t.day('2026-11-16');
-    const s = await t.student('Ava'); // Day 1: testing
-    const labels = [];
-    for (const d of ['2026-11-17', '2026-11-18', '2026-11-19']) { t.day(d); labels.push((await t.signIn(s)).workout.label); }
-    assert.deepEqual(labels, ['Week 1 · Monday: Lift', 'Week 1 · Tuesday: Run', 'Final Strength Testing']);
-    t.day('2026-11-20');
+    assert.equal((await t.signIn(s)).workout.label, 'Orientation & Strength Testing');
+    t.day('2026-11-17');
+    assert.equal((await t.signIn(s)).workout.label, 'Final Strength Testing');
+    t.day('2026-11-18');
     const r = await t.signIn(s);
     assert.equal(r.workout.status, 'complete');
-    assert.ok(r.qrSvg, 'still gets a link to their history');
-    t.day('2026-12-30'); // even after a long break
-    assert.equal((await t.signIn(s)).workout.status, 'complete');
     const token = r.dashboardUrl.split('/w/')[1];
     assert.equal((await t.phone('GET', `/api/w/${token}`)).body.complete, true);
   } finally { await t.close(); }
@@ -282,15 +289,15 @@ test('student dashboard: testing day, warm-up/cool-down, log weights and reps, s
     assert.equal(JSON.parse(t.db.prepare('SELECT results FROM student_workouts WHERE id = ?').get(testId).results).items[1].oneRepMax, 159);
     await t.phone('PUT', `/api/w/${token}/workouts/${testId}`, { results: testResults, completed: true });
 
-    // Day 2: Week 1 Monday weights.
-    t.day('2026-11-17');
+    // Wednesday: Week 1 Wednesday weights.
+    t.day('2026-11-18');
     await t.signIn(s);
     dash = (await t.phone('GET', `/api/w/${token}`)).body;
     const w1 = dash.workouts[0];
-    assert.equal(w1.dayNumber, 2);
+    assert.equal(w1.dayNumber, 4);
     detail = (await t.phone('GET', `/api/w/${token}/workouts/${w1.id}`)).body.workout;
     assert.equal(detail.kind, 'weights');
-    assert.equal(detail.items[0].name, 'High pull');
+    assert.equal(detail.items[0].name, 'Push press');
     assert.equal(detail.results.items[0].sets.length, 5);
     const results = { items: detail.items.map((it) => ({ sets: Array.from({ length: it.sets }, () => ({ weight: '95', reps: '3' })) })), notes: 'felt good' };
     assert.equal((await t.phone('PUT', `/api/w/${token}/workouts/${w1.id}`, { results, completed: true })).status, 200);
@@ -299,16 +306,16 @@ test('student dashboard: testing day, warm-up/cool-down, log weights and reps, s
     assert.equal(detail.results.notes, 'felt good');
     assert.deepEqual(detail.results.items[0].sets[0], { weight: '95', reps: '3' });
 
-    // Week 2 Monday repeats High pull: shows what they did last time.
-    for (const d of ['2026-11-18', '2026-11-19', '2026-11-20', '2026-11-23', '2026-11-24']) { t.day(d); await t.signIn(s); }
+    // Week 2 Wednesday repeats Push press: shows what they did last time.
+    for (const d of ['2026-11-19', '2026-11-25']) { t.day(d); await t.signIn(s); }
     dash = (await t.phone('GET', `/api/w/${token}`)).body;
-    assert.equal(dash.workouts[0].dayNumber, 7);
+    assert.equal(dash.workouts[0].dayNumber, 9);
     detail = (await t.phone('GET', `/api/w/${token}/workouts/${dash.workouts[0].id}`)).body.workout;
-    assert.equal(detail.items[0].name, 'High pull');
+    assert.equal(detail.items[0].name, 'Push press');
     assert.equal(detail.items[0].lastTime, '95 × 3, 95 × 3, 95 × 3, 95 × 3, 95 × 3');
 
-    // Running day: done / result, with the same warm-up and cool-down.
-    const run = dash.workouts.find((w) => w.dayNumber === 3);
+    // Running day (Week 1 Thursday): done / result, with the same warm-up and cool-down.
+    const run = dash.workouts.find((w) => w.dayNumber === 5);
     const runResults = { cooldown: true, warmup: true, items: [{ done: true, result: '', notes: '' }, { done: true, result: '5.2s' }] };
     await t.phone('PUT', `/api/w/${token}/workouts/${run.id}`, { results: runResults });
     detail = (await t.phone('GET', `/api/w/${token}/workouts/${run.id}`)).body.workout;
@@ -333,7 +340,10 @@ test('final testing day shows the first test as last time', async () => {
   const t = await setup();
   try {
     workouts.saveProgram(t.db, {
-      name: 'Short', days: [{ dayNumber: 1, week: 1, weekday: 'Monday', title: 'Lift', kind: 'weights', items: [{ name: 'Squat', sets: 1, reps: '5', prescription: '1 x 5' }] }],
+      name: 'Short', startDate: '2026-11-16', days: [
+        { dayNumber: 1, week: 1, weekday: 'Monday', title: 'Lift', kind: 'weights', items: [{ name: 'Squat', sets: 1, reps: '5', prescription: '1 x 5' }] },
+        { dayNumber: 2, week: 1, weekday: 'Tuesday', title: 'Run', kind: 'run', items: [{ name: 'Sprints', plan: '4 x 20 yd' }] },
+      ],
     }, new Date().toISOString());
     t.day('2026-11-16');
     const s = await t.student('Ava');
@@ -342,8 +352,7 @@ test('final testing day shows the first test as last time', async () => {
     await t.phone('PUT', `/api/w/${token}/workouts/${dash.workouts[0].id}`, {
       results: { items: [{ done: true }, { sets: [{ weight: '135', reps: '6' }] }, { sets: [] }, { sets: [] }] },
     });
-    t.day('2026-11-17'); await t.signIn(s);
-    t.day('2026-11-18'); await t.signIn(s);
+    t.day('2026-11-17'); await t.signIn(s); // Tuesday: the final test
     dash = (await t.phone('GET', `/api/w/${token}`)).body;
     const detail = (await t.phone('GET', `/api/w/${token}/workouts/${dash.workouts[0].id}`)).body.workout;
     assert.equal(detail.label, 'Final Strength Testing');
@@ -399,7 +408,7 @@ test('a student who signed in before the program was made active gets a workout 
     assert.equal(r.workout.dayNumber, 1);
     assert.ok(r.qrSvg);
     t.day('2026-11-17');
-    assert.equal((await t.signIn(s)).workout.dayNumber, 2);
+    assert.equal((await t.signIn(s)).workout.dayNumber, 3); // Week 1 Tuesday on the calendar
   } finally { await t.close(); }
 });
 
@@ -419,10 +428,12 @@ test('programs saved before testing days existed get them, keeping everyone in p
     const days = t.db.prepare('SELECT day_number, title, kind FROM program_days WHERE program_id = ? ORDER BY day_number').all(pid);
     assert.deepEqual(days.map((d) => [d.day_number, d.title]), [
       [1, 'Orientation & Strength Testing'], [2, 'Lift'], [3, 'Run'], [4, 'Final Strength Testing']]);
-    // The student who had done "Lift" is still on "Lift", so their next workout is "Run".
+    // The student who had done "Lift" is still on "Lift".
     assert.equal(t.db.prepare('SELECT day_number FROM student_workouts WHERE student_id = ?').get(sid).day_number, 2);
-    const next = workouts.assignWorkout(t.db, { studentId: sid, signInId: null, today: '2026-11-16', tz: 'America/Los_Angeles' });
-    assert.equal(next.workout.label, 'Tuesday: Run');
+    // It gets a session start date: the Monday of its first workout (Fri Nov 13 -> Mon Nov 9).
+    t.db.prepare('UPDATE programs SET start_date = NULL WHERE id = ?').run(pid);
+    workouts.addMissingStartDates(t.db);
+    assert.equal(t.db.prepare('SELECT start_date FROM programs WHERE id = ?').get(pid).start_date, '2026-11-09');
   } finally { await t.close(); }
 });
 
@@ -431,5 +442,61 @@ test('static files tell browsers to check for new versions', async () => {
   try {
     const res = await fetch(`${t.base}/kiosk.js`);
     assert.equal(res.headers.get('cache-control'), 'no-cache');
+  } finally { await t.close(); }
+});
+
+test('coaches enter a student\'s workouts from the Students tab (any day of the session)', async () => {
+  const t = await setup();
+  try {
+    await t.uploadPdf(); // starts Mon Nov 16
+    t.day('2026-11-18');
+    const s = await t.student('Ava'); // first visit Wed Nov 18: the test
+
+    let session = (await t.call('GET', `/api/admin/students/${s.id}/session`)).body;
+    assert.deepEqual(session.student, { firstName: 'Ava', lastName: 'Test', sportName: 'Football' });
+    assert.deepEqual([session.program.start, session.program.end], ['2026-11-16', '2027-01-08']);
+    assert.equal(session.days.length, 41, '40 workouts with Week 8 Friday replaced by the final test, plus the first test');
+    assert.deepEqual(session.days[0], { dayNumber: 1, label: 'Orientation & Strength Testing', date: '2026-11-18', workoutId: session.days[0].workoutId, completed: false, logged: false });
+    assert.ok(session.days[0].workoutId);
+    assert.deepEqual([session.days[1].label, session.days[1].date, session.days[1].workoutId],
+      ['Week 1 · Monday: Weights', '2026-11-16', null]);
+    const last = session.days[session.days.length - 1];
+    assert.deepEqual([last.dayNumber, last.label, last.date], [42, 'Final Strength Testing', '2027-01-08']);
+
+    // Fill in Week 1 Monday from the printout.
+    const { workoutId } = (await t.call('POST', `/api/admin/students/${s.id}/session/2`)).body;
+    assert.equal((await t.call('POST', `/api/admin/students/${s.id}/session/2`)).body.workoutId, workoutId, 'same row each time');
+    assert.equal((await t.call('POST', `/api/admin/students/${s.id}/session/41`)).status, 404, 'Week 8 Friday is the final test');
+    const detail = (await t.call('GET', `/api/admin/students/${s.id}/workouts/${workoutId}`)).body.workout;
+    assert.equal(detail.items[0].name, 'High pull');
+    const results = { items: detail.items.map((it) => ({ sets: Array.from({ length: it.sets }, () => ({ weight: '100', reps: '3' })) })) };
+    assert.equal((await t.call('PUT', `/api/admin/students/${s.id}/workouts/${workoutId}`, { results, completed: true })).status, 200);
+    session = (await t.call('GET', `/api/admin/students/${s.id}/session`)).body;
+    assert.deepEqual([session.days[1].logged, session.days[1].completed], [true, true]);
+
+    // The student sees it on their phone too.
+    const token = s.signup.dashboardUrl.split('/w/')[1];
+    const dash = (await t.phone('GET', `/api/w/${token}`)).body;
+    assert.ok(dash.workouts.some((w) => w.id === workoutId && w.completed));
+
+    // Kiosk accounts can't use these; another student's workout id doesn't work.
+    const ben = await t.student('Ben');
+    assert.equal((await t.call('GET', `/api/admin/students/${ben.id}/workouts/${workoutId}`)).status, 404);
+    assert.equal((await t.call('GET', '/api/admin/students/9999/session')).status, 404);
+    assert.equal((await t.call('GET', `/admin/students/${s.id}/workouts`)).status, 200);
+  } finally { await t.close(); }
+});
+
+test('a workout a coach entered ahead of time is the one the student gets that day', async () => {
+  const t = await setup();
+  try {
+    await t.uploadPdf();
+    t.day('2026-11-16');
+    const s = await t.student('Ava');
+    const { workoutId } = (await t.call('POST', `/api/admin/students/${s.id}/session/3`)).body; // Week 1 Tuesday
+    t.day('2026-11-17');
+    const r = await t.signIn(s);
+    assert.equal(r.workout.id, workoutId);
+    assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM student_workouts WHERE student_id = ? AND day_number = 3').get(s.id).n, 1);
   } finally { await t.close(); }
 });

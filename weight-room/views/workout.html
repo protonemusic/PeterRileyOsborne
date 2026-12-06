@@ -12,6 +12,9 @@
 </head>
 <body class="dash">
   <main class="wrap">
+    <div id="admin-bar" class="message warn" hidden>
+      <a href="/admin">← Back to Admin</a> · Entering this student's workouts from their printout. Saves as you type.
+    </div>
     <header class="dash-head">
       <h1 id="student-name">My Workouts</h1>
       <div class="muted" id="student-sport"></div>
@@ -26,9 +29,6 @@
       <div class="eyebrow" id="w-eyebrow"></div>
       <h2 id="w-label"></h2>
       <p class="muted small" id="w-note"></p>
-      <div id="w-restarted" class="message warn small" hidden>
-        You missed more than 5 weight room days, so you started over at Day 1.
-      </div>
       <form id="w-form" autocomplete="off">
         <div id="w-items"></div>
         <div class="field">
@@ -44,11 +44,11 @@
 
     <section class="card" id="empty" hidden>
       <h2>No workouts yet</h2>
-      <p class="muted">Your workouts show up here after you sign in at the weight room.</p>
+      <p class="muted" id="empty-text">Your workouts show up here after you sign in at the weight room.</p>
     </section>
 
     <section class="card" id="history-card" hidden>
-      <h2>Workout History</h2>
+      <h2 id="history-title">Workout History</h2>
       <ul class="history" id="history"></ul>
     </section>
   </main>

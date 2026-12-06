@@ -267,9 +267,11 @@ test('notify coaches emails each sport once and skips sports without coaches', a
     assert.match(t.sent[0].text, /Ben Cho/);
     assert.doesNotMatch(t.sent[0].text, /Cy Park/);
 
-    // Sending again only reports what's new: Track still pending (no coach), Football already done.
+    // Each send clears everything pending, including Track (no coach), so the next send
+    // only covers new sign-ins.
+    assert.match(r[1].reason, /\(cleared\)$/);
     const again = (await t.call('POST', '/api/admin/notify')).body.results;
-    assert.deepEqual(again.map((x) => [x.sportName, x.status]), [['Track', 'skipped']]);
+    assert.deepEqual(again, []);
     assert.equal(t.sent.length, 1);
 
     const history = (await t.call('GET', '/api/admin/notifications')).body.notifications;
@@ -364,12 +366,16 @@ test('import endpoint, coaches without email, and editing a coach', async () => 
 
     let results = (await t.call('POST', '/api/admin/notify')).body.results;
     assert.deepEqual(results.map((x) => [x.sportName, x.status]), [['Football', 'sent'], ['Girls Soccer', 'skipped']]);
-    assert.equal(results[1].reason, 'No coach email addresses on file');
+    assert.equal(results[1].reason, 'No coach email addresses on file (cleared)');
     assert.deepEqual(t.sent[0].to, ['"Coach Smith" <smith@school.org>']); // Chase Beach has no email yet
 
-    // Add the email, then the pending Girls Soccer sign-in goes out.
+    // Add the email: that cleared sign-in isn't re-sent, but the next one goes to the coach.
     const hay = soccer.coaches[0];
     assert.equal((await t.call('PUT', `/api/admin/coaches/${hay.id}`, { name: 'Colin Hay', email: 'Hay@School.org' })).status, 200);
+    assert.deepEqual((await t.call('POST', '/api/admin/notify')).body.results, []);
+    t.clock.now = new Date('2026-11-17T22:00:00Z');
+    await t.login();
+    await t.call('POST', '/api/signin', { studentId: st.id });
     results = (await t.call('POST', '/api/admin/notify')).body.results;
     assert.deepEqual(results.map((x) => [x.sportName, x.status]), [['Girls Soccer', 'sent']]);
     assert.deepEqual(t.sent[1].to, ['"Colin Hay" <hay@school.org>']);

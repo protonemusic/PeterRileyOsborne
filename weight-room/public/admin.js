@@ -473,34 +473,31 @@ $('import-run').addEventListener('click', () => act(async () => {
 }));
 
 // ---------- workout programs ----------
+let teamPicker = null;
+const teamsText = (p) => (p.teams.length ? p.teams.map((x) => x.name).join(', ') : 'Default (everyone)');
+
 async function loadPrograms() {
   const { programs } = await api('/api/admin/programs');
-  const active = programs.find((p) => p.active);
-  const cur = $('program-current');
-  cur.replaceChildren(active
-    ? h('div', {}, h('strong', {}, active.name),
-      ` · ${fmtDay(active.startDate)} – ${fmtDay(active.endDate)} · ${active.students} student${active.students === 1 ? '' : 's'} started`)
-    : h('span', {}, 'No program yet. Upload one below. Until then, students sign in without a workout.'));
-  $('start-row').hidden = !active;
-  if (active) {
-    $('start-date').value = active.startDate;
-    $('start-save').onclick = () => act(async () => {
-      if (!$('start-date').value) throw new Error('Please choose a start date');
-      await api(`/api/admin/programs/${active.id}/start-date`, { method: 'PUT', body: { startDate: $('start-date').value } });
-      flash('Session start date changed. (It always starts on a Monday.)', 'ok');
-      await loadPrograms();
-    });
-  }
+  if (!state.sports.length) await loadSports();
+  const box = $('active-programs');
+  const active = programs.filter((p) => p.active).sort((a, b) => a.teams.length - b.teams.length);
+  box.replaceChildren(...(active.length ? active.map(activeProgramCard)
+    : [h('p', { className: 'muted' }, 'No program yet. Upload one below. Until then, students sign in without a workout.')]));
   if (!$('program-start').value) $('program-start').value = nextMonday();
+  if (!teamPicker) {
+    teamPicker = sportPicker([]);
+    $('program-teams').replaceChildren(teamPicker.el);
+  }
 
   const body = $('program-rows');
   body.replaceChildren();
   if (!programs.length) {
-    body.append(h('tr', {}, h('td', { colSpan: 5, className: 'muted' }, 'No programs uploaded yet.')));
+    body.append(h('tr', {}, h('td', { colSpan: 6, className: 'muted' }, 'No programs uploaded yet.')));
   }
   for (const p of programs) {
     body.append(h('tr', {},
       h('td', {}, p.name, p.active ? h('span', { className: 'pill ok', style: 'margin-left:6px' }, 'Active') : null),
+      h('td', { className: 'small' }, teamsText(p)),
       h('td', {}, String(p.totalDays)),
       h('td', { className: 'small' }, p.uploaded),
       h('td', {}, String(p.students)),
@@ -512,7 +509,7 @@ async function loadPrograms() {
           $('program-result').scrollIntoView({ behavior: 'smooth' });
         }) }, 'View'),
         p.active ? null : h('button', { className: 'link', onclick: () => act(async () => {
-          const startDate = prompt(`Make "${p.name}" the active program. Session start date (a Monday, YYYY-MM-DD):`, p.startDate || nextMonday());
+          const startDate = prompt(`Make "${p.name}" active for ${teamsText(p)}. It replaces the active program for the same teams. Session start date (a Monday, YYYY-MM-DD):`, p.startDate || nextMonday());
           if (!startDate) return;
           await api(`/api/admin/programs/${p.id}/activate`, { method: 'POST', body: { startDate } });
           await loadPrograms();
@@ -523,6 +520,60 @@ async function loadPrograms() {
           await loadPrograms();
         }) }, 'Delete')),
     ));
+  }
+}
+
+/** One active program: teams, dates, start date, and replacing its file with an edited version. */
+function activeProgramCard(p) {
+  const start = h('input', { type: 'date', value: p.startDate, ariaLabel: `${p.name} start date` });
+  const file = h('input', { type: 'file', accept: '.pdf,.docx,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document', ariaLabel: `Edited file for ${p.name}` });
+  const result = h('div', { className: 'small' });
+  const replaceBtn = h('button', { type: 'button', className: 'primary', disabled: true, onclick: () => onReplace() }, 'Replace');
+  file.addEventListener('change', () => { replaceBtn.disabled = true; result.replaceChildren(); });
+  return h('div', { className: 'sport program-card' },
+    h('div', { className: 'sport-head', style: 'cursor:default' },
+      h('h3', {}, p.name),
+      h('span', { className: `pill ${p.teams.length ? '' : 'ok'}` }, teamsText(p)),
+      h('span', { className: 'spacer' }),
+      h('span', { className: 'muted small' }, `${fmtDay(p.startDate)} – ${fmtDay(p.endDate)} · ${p.students} student${p.students === 1 ? '' : 's'}`)),
+    h('div', { className: 'filter-row' },
+      h('div', { className: 'field' }, h('label', {}, 'Session start (Week 1 Monday)'), start),
+      h('button', { type: 'button', onclick: () => act(async () => {
+        if (!start.value) throw new Error('Please choose a start date');
+        await api(`/api/admin/programs/${p.id}/start-date`, { method: 'PUT', body: { startDate: start.value } });
+        flash(`${p.name}: start date changed. (It always starts on a Monday.)`, 'ok');
+        await loadPrograms();
+      }) }, 'Change Start Date'),
+      p.teams.length ? h('button', { type: 'button', className: 'link danger', onclick: () => act(async () => {
+        if (!confirm(`Stop using "${p.name}"? Its players go back to the default program.`)) return;
+        await api(`/api/admin/programs/${p.id}/deactivate`, { method: 'POST' });
+        await loadPrograms();
+      }) }, 'Stop Using') : null),
+    h('details', { className: 'replace-box' },
+      h('summary', {}, 'Replace with Edited File'),
+      h('p', { className: 'muted small' }, 'Upload an edited version of this program. The start date, teams and everything students have logged stay, so everyone stays on the same day of the calendar.'),
+      h('div', { className: 'filter-row' },
+        h('div', { className: 'field' }, file),
+        h('button', { type: 'button', onclick: () => act(async () => {
+          const f = file.files[0];
+          if (!f) throw new Error('Please choose the edited PDF or Word file');
+          const { days, warnings } = await uploadProgram('/api/admin/programs/preview', f);
+          const same = days.length === p.totalDays;
+          renderProgramDays(result, days, warnings, `Found ${days.length} days (now ${p.totalDays}).${same ? '' : ' The number of days changed: check that the weeks still line up.'} Nothing is saved until you tap Replace.`);
+          replaceBtn.disabled = false;
+        }) }, 'Preview'),
+        replaceBtn),
+      result));
+  function onReplace() {
+    return act(async () => {
+      const f = file.files[0];
+      if (!f) throw new Error('Please choose the edited PDF or Word file');
+      if (!confirm(`Replace "${p.name}" with ${f.name}? Students keep their place and logged workouts.`)) return;
+      replaceBtn.disabled = true;
+      const r = await uploadProgram(`/api/admin/programs/${p.id}/replace?filename=${encodeURIComponent(f.name)}`, f);
+      flash(`"${p.name}" updated from ${f.name} (${r.days} days). Everyone stays on the same day.`, 'ok');
+      await loadPrograms();
+    });
   }
 }
 
@@ -587,15 +638,19 @@ $('program-save').addEventListener('click', () => act(async () => {
   const file = programFile();
   const name = $('program-name').value.trim();
   if (!name) throw new Error('Please give the program a name');
-  if (!confirm(`Make "${name}" the active program? Everyone starts it at Day 1 on their next sign-in.`)) return;
+  const chosen = teamPicker ? teamPicker.value() : [];
+  const forWho = chosen.length ? state.sports.filter((x) => chosen.includes(x.id)).map((x) => x.name).join(', ') + ' (in season)' : 'everyone (default)';
+  if (!confirm(`Make "${name}" active for ${forWho}? It replaces the active program for the same teams. Each student's first visit in it is the orientation & strength test.`)) return;
   $('program-save').disabled = true;
   const startDate = $('program-start').value;
   if (!startDate) throw new Error('Please choose the session start date');
-  const r = await uploadProgram(`/api/admin/programs?name=${encodeURIComponent(name)}&filename=${encodeURIComponent(file.name)}&startDate=${startDate}`, file);
-  flash(`"${name}" is now the active program (${r.days} workouts).`, 'ok');
+  const teams = teamPicker ? teamPicker.value() : [];
+  const r = await uploadProgram(`/api/admin/programs?name=${encodeURIComponent(name)}&filename=${encodeURIComponent(file.name)}&startDate=${startDate}&sportIds=${teams.join(',')}`, file);
+  flash(`"${name}" is now active for ${forWho} (${r.days} days).`, 'ok');
   $('program-file').value = '';
   $('program-name').value = '';
   $('program-result').replaceChildren();
+  teamPicker = null;
   await loadPrograms();
 }));
 

@@ -81,17 +81,67 @@ function insertDay(db, programId, d) {
 }
 
 // ---------- programs ----------
-/** Saves uploaded days (testing days are added here) as the new active program. */
-function saveProgram(db, { name, filename, days, startDate }, nowIso) {
+// Several programs can be active at once: one default (no teams) for everyone, plus programs
+// for specific teams. A student playing an in-season sport that has its own active program
+// gets that program; everyone else gets the default.
+
+const programTeams = (db, programId) => db.prepare(`SELECT sp.id, sp.name FROM program_sports ps
+  JOIN sports sp ON sp.id = ps.sport_id WHERE ps.program_id = ? ORDER BY sp.name COLLATE NOCASE`).all(programId);
+
+/**
+ * Make a program active (in a transaction). It takes over from any active program for the same
+ * teams: the default replaces the default; a team program replaces programs for any of its teams.
+ */
+function activate(db, programId) {
+  const teams = programTeams(db, programId).map((t) => t.id);
+  const others = db.prepare('SELECT id FROM programs WHERE active = 1 AND id <> ?').all(programId).map((r) => r.id);
+  for (const other of others) {
+    const otherTeams = programTeams(db, other).map((t) => t.id);
+    const clash = teams.length ? otherTeams.some((t) => teams.includes(t)) : otherTeams.length === 0;
+    if (clash) db.prepare('UPDATE programs SET active = 0 WHERE id = ?').run(other);
+  }
+  db.prepare('UPDATE programs SET active = 1 WHERE id = ?').run(programId);
+}
+
+function setProgramTeams(db, programId, sportIds) {
+  db.prepare('DELETE FROM program_sports WHERE program_id = ?').run(programId);
+  const ins = db.prepare('INSERT OR IGNORE INTO program_sports (program_id, sport_id) VALUES (?, ?)');
+  for (const id of sportIds || []) ins.run(programId, id);
+}
+
+/** Saves uploaded days (testing days are added here) as a new active program. */
+function saveProgram(db, { name, filename, days, startDate, sportIds = [] }, nowIso) {
   days = withTestDays(days);
   const start = mondayOf(startDate || nowIso.slice(0, 10));
   return tx(db, () => {
-    db.exec('UPDATE programs SET active = 0');
     const programId = Number(db.prepare(`INSERT INTO programs (name, filename, created_at, active, start_date)
-      VALUES (?, ?, ?, 1, ?)`).run(name, filename || '', nowIso, start).lastInsertRowid);
+      VALUES (?, ?, ?, 0, ?)`).run(name, filename || '', nowIso, start).lastInsertRowid);
     for (const d of days) insertDay(db, programId, d);
+    setProgramTeams(db, programId, sportIds);
+    activate(db, programId);
     return programId;
   });
+}
+
+function activateProgram(db, programId, startDate) {
+  tx(db, () => {
+    if (startDate) setStartDate(db, programId, startDate);
+    activate(db, programId);
+  });
+}
+
+/**
+ * Replace a program's days with an edited version of the file. The program, its teams, its
+ * start date and everything students logged stay, so everyone is still on the same calendar day.
+ */
+function replaceProgramDays(db, programId, days, filename) {
+  days = withTestDays(days);
+  tx(db, () => {
+    db.prepare('DELETE FROM program_days WHERE program_id = ?').run(programId);
+    for (const d of days) insertDay(db, programId, d);
+    if (filename) db.prepare('UPDATE programs SET filename = ? WHERE id = ?').run(filename, programId);
+  });
+  return days.length;
 }
 
 // ---------- the shared session calendar ----------
@@ -142,10 +192,40 @@ function addMissingStartDates(db) {
   }
 }
 
+const PROGRAM_COLUMNS = `p.id, p.name, p.filename, p.created_at AS createdAt, p.start_date AS startDate,
+  (SELECT COUNT(*) FROM program_days d WHERE d.program_id = p.id) AS totalDays`;
+
+/** The active default program (the one with no teams), used for anyone without a team program. */
 function activeProgram(db) {
-  return db.prepare(`SELECT p.id, p.name, p.filename, p.created_at AS createdAt, p.start_date AS startDate,
-      (SELECT COUNT(*) FROM program_days d WHERE d.program_id = p.id) AS totalDays
-    FROM programs p WHERE p.active = 1`).get() || null;
+  return db.prepare(`SELECT ${PROGRAM_COLUMNS} FROM programs p WHERE p.active = 1
+    AND NOT EXISTS (SELECT 1 FROM program_sports ps WHERE ps.program_id = p.id)
+    ORDER BY p.created_at DESC LIMIT 1`).get() || null;
+}
+
+/** All active programs with their teams (an empty list = the default). */
+function activePrograms(db) {
+  return db.prepare(`SELECT ${PROGRAM_COLUMNS} FROM programs p WHERE p.active = 1 ORDER BY p.created_at DESC`).all()
+    .map((p) => ({ ...p, teams: programTeams(db, p.id) }));
+}
+
+/**
+ * The program a student follows on a date: an active program for one of their sports that is
+ * in season that day (first by sport name), otherwise the default program.
+ */
+function programForStudent(db, studentId, today) {
+  const { currentSeasons } = require('./sports');
+  const seasons = currentSeasons(db, today);
+  if (seasons.length) {
+    const marks = seasons.map(() => '?').join(', ');
+    const team = db.prepare(`SELECT ${PROGRAM_COLUMNS} FROM programs p
+      JOIN program_sports ps ON ps.program_id = p.id
+      JOIN student_sports ss ON ss.sport_id = ps.sport_id AND ss.student_id = ?
+      JOIN sports sp ON sp.id = ps.sport_id
+      WHERE p.active = 1 AND EXISTS (SELECT 1 FROM sport_seasons se WHERE se.sport_id = ps.sport_id AND se.season IN (${marks}))
+      ORDER BY sp.name COLLATE NOCASE LIMIT 1`).get(studentId, ...seasons);
+    if (team) return team;
+  }
+  return activeProgram(db);
 }
 
 function getProgramDay(db, programId, dayNumber) {
@@ -193,7 +273,7 @@ function summarize(db, row, program) {
  * Returns { status: 'assigned' | 'complete' | 'none', workout }.
  */
 function assignWorkout(db, { studentId, signInId, today }) {
-  const program = activeProgram(db);
+  const program = programForStudent(db, studentId, today);
   if (!program || !program.totalDays) return { status: 'none', workout: null };
 
   const todays = db.prepare(`SELECT * FROM student_workouts WHERE student_id = ? AND assigned_date = ?
@@ -224,8 +304,8 @@ function assignWorkout(db, { studentId, signInId, today }) {
  * A coach entering a student's workouts (from their printout): every day of the active
  * session with its date and whether something is logged.
  */
-function sessionDays(db, studentId) {
-  const program = activeProgram(db);
+function sessionDays(db, studentId, today) {
+  const program = programForStudent(db, studentId, today);
   if (!program || !program.totalDays) return { program: null, days: [] };
   const { dates } = schedule(program);
   const rows = db.prepare(`SELECT id, day_number, assigned_date, completed_at, results FROM student_workouts
@@ -251,7 +331,7 @@ function sessionDays(db, studentId) {
 
 /** Make sure a student has a workout row for a session day (for a coach to fill in). */
 function ensureSessionWorkout(db, studentId, dayNumber, today) {
-  const program = activeProgram(db);
+  const program = programForStudent(db, studentId, today);
   if (!program) return null;
   const existing = db.prepare('SELECT id FROM student_workouts WHERE student_id = ? AND program_id = ? AND day_number = ?')
     .get(studentId, program.id, dayNumber);
@@ -265,8 +345,8 @@ function ensureSessionWorkout(db, studentId, dayNumber, today) {
 }
 
 /** Where a student is in the active program, for the admin Students list. */
-function progressFor(db, studentId) {
-  const program = activeProgram(db);
+function progressFor(db, studentId, today) {
+  const program = programForStudent(db, studentId, today);
   if (!program) return null;
   const last = db.prepare(`SELECT day_number FROM student_workouts WHERE student_id = ? AND program_id = ?
     ORDER BY assigned_date DESC, id DESC LIMIT 1`).get(studentId, program.id);
@@ -385,7 +465,7 @@ function dashboard(db, token, today) {
         WHERE ss.student_id = st.id ORDER BY sp.name COLLATE NOCASE)) AS sportName
     FROM students st WHERE st.workout_token = ?`).get(token);
   if (!student) return null;
-  const program = activeProgram(db);
+  const program = programForStudent(db, student.id, today);
   const rows = db.prepare(`SELECT sw.*, (SELECT COUNT(*) FROM program_days d WHERE d.program_id = sw.program_id) AS total
     FROM student_workouts sw WHERE sw.student_id = ? ORDER BY sw.assigned_date DESC, sw.id DESC LIMIT 200`).all(student.id);
   const workouts = rows.map((r) => {
@@ -408,7 +488,8 @@ function dashboard(db, token, today) {
 }
 
 module.exports = {
-  oneRepMaxFrom, ONE_REP_MAX_FACTOR, withTestDays, addMissingTestDays, saveProgram, activeProgram, getProgramDay,
+  oneRepMaxFrom, ONE_REP_MAX_FACTOR, withTestDays, addMissingTestDays, saveProgram, activeProgram, activePrograms,
+  programForStudent, programTeams, activateProgram, replaceProgramDays, getProgramDay,
   ensureToken, resetToken, mondayOf, schedule, sessionIndex, setStartDate, addMissingStartDates, sessionDays,
   ensureSessionWorkout, assignWorkout, progressFor, workoutDetail, saveResults, dashboard,
 };

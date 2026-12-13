@@ -22,8 +22,12 @@ button emails each sport's coaches a list of their athletes who signed in.
     A coach's email is optional at first; coaches without one show **No email** and aren't emailed
     until you add it.
     Coach emails go to the coaches of every sport a student plays.
-  - **Workouts:** upload the workout program (PDF or Word), preview every day, choose the session's
-    start date (a Monday), then make it active. The start date can be changed later.
+  - **Workouts:** upload a workout program (PDF or Word), preview every day, choose the session's
+    start date (a Monday) and, optionally, the teams it's for, then make it active. A program with no
+    teams is the **default** for everyone; a team program (e.g. Baseball) is used instead by players of
+    that sport while it's in season. Each active program can have its start date changed or be
+    **replaced with an edited file**: same program, start date and logged workouts, so everyone stays
+    on the same day.
   - **Students:** fix names or sports, see where each student is in the program, **Enter Workouts**
     for a student from their printout (every day of the session, logged or not), open their workout
     page, or give them a new workout link.

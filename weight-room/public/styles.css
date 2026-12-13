@@ -426,3 +426,10 @@ dialog.prompt .row { flex-wrap: nowrap; }
 }
 a.link { color: var(--accent); font-weight: 600; padding: 4px 6px; text-decoration: none; }
 a.link:hover { text-decoration: underline; }
+
+/* Workouts tab: active program cards */
+.program-card { padding: 12px 16px 16px; }
+.program-card .sport-head { padding: 4px 0 10px; min-height: 0; }
+.replace-box { margin-top: 10px; border-top: 1px solid var(--border); padding-top: 10px; }
+.replace-box > summary { cursor: pointer; font-weight: 600; color: var(--accent); }
+#program-teams .sport-picker { max-width: 320px; }

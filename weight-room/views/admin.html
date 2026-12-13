@@ -104,21 +104,15 @@
       <!-- Students -->
       <section data-panel="workouts" hidden>
         <div class="card">
-          <h2>Current Program</h2>
-          <div id="program-current" class="muted">Loading…</div>
-          <div class="filter-row" id="start-row" hidden style="margin-top:14px">
-            <div class="field">
-              <label for="start-date">Session start (Week 1 Monday)</label>
-              <input id="start-date" type="date">
-            </div>
-            <button type="button" id="start-save">Change Start Date</button>
-          </div>
-          <p class="muted small" style="margin-top:12px">
-            Everyone follows the same 8-week calendar: on any date, every student gets that date's workout
-            (Week 1 Monday is the start date; workouts run Monday to Friday). Each student's first visit is their
-            Orientation &amp; Strength Testing, and the Final Strength Testing replaces the last workout day for everyone.
-            Weekends and days before the start have no workout; after the last day students see "Program complete".
+          <h2>Active Programs</h2>
+          <p class="muted small">
+            The <strong>default</strong> program (no teams) is for everyone. A program for specific teams is used instead by
+            students who play one of those sports while it's <strong>in season</strong>. Each program follows its own
+            8-week calendar from its start date (Week 1 Monday; workouts Monday to Friday): on any date every student on it
+            gets that date's workout. A student's first visit in a program is its Orientation &amp; Strength Testing, and
+            the Final Strength Testing replaces its last workout day. Weekends and days before the start have no workout.
           </p>
+          <div id="active-programs"><p class="muted">Loading…</p></div>
         </div>
 
         <div class="card">
@@ -141,6 +135,11 @@
               <label for="program-start">Session start (a Monday)</label>
               <input id="program-start" type="date">
             </div>
+            <div class="field">
+              <label>Teams</label>
+              <div id="program-teams"></div>
+              <div class="muted small">Leave empty for the default program (everyone).</div>
+            </div>
           </div>
           <div class="row" style="gap:8px;flex-wrap:nowrap">
             <button type="button" id="program-preview" style="flex:0 0 auto">Preview</button>
@@ -153,7 +152,7 @@
           <h2>All Programs</h2>
           <div class="table-wrap">
             <table>
-              <thead><tr><th>Name</th><th>Days</th><th>Uploaded</th><th>Students</th><th></th></tr></thead>
+              <thead><tr><th>Name</th><th>Teams</th><th>Days</th><th>Uploaded</th><th>Students</th><th></th></tr></thead>
               <tbody id="program-rows"></tbody>
             </table>
           </div>

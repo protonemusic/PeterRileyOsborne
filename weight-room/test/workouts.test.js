@@ -500,3 +500,74 @@ test('a workout a coach entered ahead of time is the one the student gets that d
     assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM student_workouts WHERE student_id = ? AND day_number = 3').get(s.id).n, 1);
   } finally { await t.close(); }
 });
+
+test('team programs: in-season players of that sport get it, everyone else the default', async () => {
+  const t = await setup();
+  try {
+    // Seasons: fall Aug 17-Nov 15, winter Nov 16-Mar 1, spring Mar 2-Jun 6 (defaults).
+    const baseball = (await t.call('POST', '/api/admin/sports', { name: 'Baseball' })).body;
+    await t.call('PUT', `/api/admin/sports/${baseball.id}/seasons`, { seasons: ['spring'] });
+    await t.uploadPdf('Default Program', '2027-03-01');
+    const up = await t.call('POST', `/api/admin/programs?name=Baseball%20Program&filename=b.docx&startDate=2027-03-01&sportIds=${baseball.id}`, null,
+      { raw: fs.readFileSync(path.join(__dirname, 'fixtures', 'sample-program.docx')), type: 'application/octet-stream' });
+    assert.equal(up.status, 201);
+    let list = (await t.call('GET', '/api/admin/programs')).body.programs;
+    assert.deepEqual(list.map((p) => [p.name, p.active, p.teams.map((x) => x.name)]).sort(),
+      [['Baseball Program', true, ['Baseball']], ['Default Program', true, []]], 'both active');
+
+    t.day('2027-03-02'); // spring
+    await t.call('POST', '/api/login', { email: 'admin@test.org', password: 'admin-pass' }); // clock jumped past the 14-day login
+    const ava = await t.student('Ava'); // Football only -> default
+    const bo = (await t.call('POST', '/api/signup', { firstName: 'Bo', lastName: 'Two', sportIds: [ava.sportIds[0], baseball.id] })).body;
+    t.day('2027-03-03');
+    assert.equal((await t.signIn(ava)).workout.label, 'Week 1 · Wednesday: Weights');
+    // Bo plays baseball (in season): the short baseball program (test, Mon, Tue -> final test) is
+    // already over by Wednesday, while Ava continues the default program.
+    assert.equal(bo.workout.totalDays, 4, 'sign-up gave the baseball program\'s test');
+    assert.equal(bo.workout.label, 'Orientation & Strength Testing');
+    assert.equal((await t.signIn(bo.student)).workout.status, 'complete');
+
+    // Out of baseball season Bo is back on the default program (and takes its test first).
+    t.day('2027-03-10'); // still inside the default session; baseball taken out of season
+    await t.call('PUT', `/api/admin/sports/${baseball.id}/seasons`, { seasons: [] });
+    const r = await t.signIn(bo.student);
+    assert.equal(r.workout.label, 'Orientation & Strength Testing');
+    assert.equal(r.workout.totalDays, 42);
+
+    // A new default replaces the old default but leaves the baseball program alone.
+    await t.uploadPdf('Default v2', '2027-03-01');
+    list = (await t.call('GET', '/api/admin/programs')).body.programs;
+    assert.deepEqual(list.filter((p) => p.active).map((p) => p.name).sort(), ['Baseball Program', 'Default v2']);
+    // Deactivating a team program.
+    assert.equal((await t.call('POST', `/api/admin/programs/${up.body.id}/deactivate`)).status, 200);
+    list = (await t.call('GET', '/api/admin/programs')).body.programs;
+    assert.deepEqual(list.filter((p) => p.active).map((p) => p.name), ['Default v2']);
+  } finally { await t.close(); }
+});
+
+test('replacing a program with an edited file keeps its start date, place and logged workouts', async () => {
+  const t = await setup();
+  try {
+    const { body: { id } } = await t.uploadPdf(); // starts Mon Nov 16
+    t.day('2026-11-16');
+    const s = await t.student('Ava');
+    t.day('2026-11-18');
+    const before = await t.signIn(s); // Week 1 Wednesday
+    const token = before.dashboardUrl.split('/w/')[1];
+    await t.phone('PUT', `/api/w/${token}/workouts/${before.workout.id}`, { results: { notes: 'kept' } });
+
+    // Upload the "edited" file (here: the same PDF) over it.
+    const r = await t.call('POST', `/api/admin/programs/${id}/replace?filename=edited.pdf`, null, { raw: PDF, type: 'application/octet-stream' });
+    assert.deepEqual(r.body, { id, days: 42 });
+    const list = (await t.call('GET', '/api/admin/programs')).body.programs;
+    assert.deepEqual(list.map((p) => [p.id, p.startDate, p.filename, p.active]), [[id, '2026-11-16', 'edited.pdf', true]]);
+
+    // Same workout and notes on the phone; tomorrow is still Week 1 Thursday.
+    const detail = (await t.phone('GET', `/api/w/${token}/workouts/${before.workout.id}`)).body.workout;
+    assert.equal(detail.label, 'Week 1 · Wednesday: Weights');
+    assert.equal(detail.results.notes, 'kept');
+    t.day('2026-11-19');
+    assert.equal((await t.signIn(s)).workout.label, 'Week 1 · Thursday: Run (Quickness + Agility)');
+    assert.equal((await t.call('POST', '/api/admin/programs/999/replace', null, { raw: PDF, type: 'application/octet-stream' })).status, 404);
+  } finally { await t.close(); }
+});

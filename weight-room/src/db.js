@@ -120,6 +120,13 @@ CREATE TABLE IF NOT EXISTS sport_seasons (
   PRIMARY KEY (sport_id, season)
 );
 
+-- A program can be for specific teams; a program with no teams is the default for everyone else.
+CREATE TABLE IF NOT EXISTS program_sports (
+  program_id INTEGER NOT NULL REFERENCES programs(id) ON DELETE CASCADE,
+  sport_id   INTEGER NOT NULL REFERENCES sports(id) ON DELETE CASCADE,
+  PRIMARY KEY (program_id, sport_id)
+);
+
 CREATE TABLE IF NOT EXISTS settings (
   key   TEXT PRIMARY KEY,
   value TEXT NOT NULL

@@ -465,7 +465,7 @@ function createApp({ db, mailer, config }) {
         sports: bySt.get(s.id) || [],
         sportIds: (bySt.get(s.id) || []).map((x) => x.id),
         sportName: sportsMod.sportNames(bySt.get(s.id)),
-        workout: workouts.progressFor(db, s.id),
+        workout: workouts.progressFor(db, s.id, today()),
         lastSignIn: s.lastSignIn ? `${formatDay(s.lastSignIn, tz)}, ${formatTime(s.lastSignIn, tz)}` : null,
       })),
     });
@@ -523,7 +523,10 @@ function createApp({ db, mailer, config }) {
     const startDate = String(req.query.startDate || '');
     if (!isValidDate(startDate)) throw bad('Please choose the session start date');
     const filename = String(req.query.filename || '').slice(0, 200);
-    const id = workouts.saveProgram(db, { name, filename, days, startDate }, now().toISOString());
+    // Teams: comma-separated sport ids; none = the default program for everyone else.
+    const sportIds = String(req.query.sportIds || '').split(',').filter(Boolean).map((v) => toId(v, 'sport'));
+    for (const sid of sportIds) if (!getSport(sid)) throw bad('Please choose valid teams');
+    const id = workouts.saveProgram(db, { name, filename, days, startDate, sportIds }, now().toISOString());
     const saved = db.prepare('SELECT COUNT(*) AS n FROM program_days WHERE program_id = ?').get(id).n;
     res.status(201).json({ id, days: saved });
   });
@@ -538,6 +541,7 @@ function createApp({ db, mailer, config }) {
       programs: programs.map((p) => ({
         ...p, active: Boolean(p.active), uploaded: formatDay(p.createdAt, tz),
         endDate: p.startDate ? workouts.schedule(p).end : null,
+        teams: workouts.programTeams(db, p.id),
       })),
     });
   });
@@ -554,12 +558,25 @@ function createApp({ db, mailer, config }) {
     if (!db.prepare('SELECT 1 FROM programs WHERE id = ?').get(id)) throw notFound('Program');
     const startDate = req.body?.startDate;
     if (startDate != null && !isValidDate(startDate)) throw bad('Please choose a valid start date');
-    tx(db, () => {
-      db.exec('UPDATE programs SET active = 0');
-      db.prepare('UPDATE programs SET active = 1 WHERE id = ?').run(id);
-      if (startDate) workouts.setStartDate(db, id, startDate);
-    });
+    workouts.activateProgram(db, id, startDate);
     res.json({ ok: true });
+  });
+
+  // Stop using a program (e.g. a team's program after its season).
+  admin.post('/programs/:id/deactivate', (req, res) => {
+    const id = toId(req.params.id);
+    if (db.prepare('UPDATE programs SET active = 0 WHERE id = ?').run(id).changes === 0) throw notFound('Program');
+    res.json({ ok: true });
+  });
+
+  // Upload an edited version of a program's file: same program, start date and logged
+  // workouts, so everyone stays on the same calendar day.
+  admin.post('/programs/:id/replace', upload, async (req, res) => {
+    const id = toId(req.params.id);
+    if (!db.prepare('SELECT 1 FROM programs WHERE id = ?').get(id)) throw notFound('Program');
+    const { days } = await parseUpload(req);
+    const filename = String(req.query.filename || '').slice(0, 200);
+    res.json({ id, days: workouts.replaceProgramDays(db, id, days, filename) });
   });
 
   // Move the session's start (always a Monday; any date picks that week's Monday).
@@ -580,7 +597,7 @@ function createApp({ db, mailer, config }) {
 
   admin.get('/students/:id/session', (req, res) => {
     const st = studentOr404(toId(req.params.id));
-    const { program, days } = workouts.sessionDays(db, st.id);
+    const { program, days } = workouts.sessionDays(db, st.id, today());
     res.setHeader('Cache-Control', 'no-store');
     res.json({ student: { firstName: st.firstName, lastName: st.lastName, sportName: withSports(st).sportName }, program, days });
   });
